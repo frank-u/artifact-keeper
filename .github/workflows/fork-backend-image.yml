@@ -2,12 +2,10 @@
 # amd64 only, same buildkitd caps and swap as upstream's docker-publish.yml.
 name: Fork backend image
 on:
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Image tag
-        required: true
-        default: 1.13.2-parsed-index.1
+  push:
+    branches: [fix/debian-parsed-index-cache]
+env:
+  TAG: 1.13.2-parsed-index.1
 permissions:
   contents: read
   packages: write
@@ -38,7 +36,7 @@ jobs:
           file: ./docker/Dockerfile.backend
           platforms: linux/amd64
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/artifact-keeper-backend:${{ inputs.tag }}
+          tags: ghcr.io/${{ github.repository_owner }}/artifact-keeper-backend:${{ env.TAG }}
           no-cache-filters: rootfs-builder,grype-bin,buildkit-bin,grype-db-seed,runtime
           build-args: |
             GIT_SHA=${{ github.sha }}
