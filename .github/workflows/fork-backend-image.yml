@@ -1,0 +1,46 @@
+# Fork-only: build the backend image from this branch for the blackops cluster.
+# amd64 only, same buildkitd caps and swap as upstream's docker-publish.yml.
+name: Fork backend image
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag
+        required: true
+        default: 1.13.2-parsed-index.1
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver-opts: |
+            memory=12g
+            memory-swap=27g
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Add swap
+        run: |
+          sudo fallocate -l 20G /ak-ci-swapfile && sudo chmod 600 /ak-ci-swapfile \
+            && sudo mkswap /ak-ci-swapfile >/dev/null && sudo swapon /ak-ci-swapfile || true
+          swapon --show; free -m; df -h / | tail -1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ./docker/Dockerfile.backend
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/artifact-keeper-backend:${{ inputs.tag }}
+          no-cache-filters: rootfs-builder,grype-bin,buildkit-bin,grype-db-seed,runtime
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            CARGO_BUILD_JOBS=4
+            CARGO_FEATURES=jemalloc
