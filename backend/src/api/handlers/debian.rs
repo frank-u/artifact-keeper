@@ -1903,6 +1903,23 @@ impl IndexCandidate {
     }
 }
 
+/// Parsed `Packages` tables by (SHA-256 of the cached bytes, decoded-as name).
+/// Weighed by entries held (a trixie `main` table is ~63k), so the memory it
+/// can pin is bounded whatever the number of mirrors.
+type ParsedPackages = std::sync::Arc<HashMap<String, (String, u64)>>;
+
+fn parsed_packages_cache() -> &'static moka::future::Cache<(String, String), ParsedPackages> {
+    static CACHE: std::sync::OnceLock<moka::future::Cache<(String, String), ParsedPackages>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        moka::future::Cache::builder()
+            .weigher(|_, v: &ParsedPackages| u32::try_from(v.len().max(1)).unwrap_or(u32::MAX))
+            .max_capacity(600_000)
+            .time_to_idle(std::time::Duration::from_secs(6 * 3600))
+            .build()
+    })
+}
+
 /// The cached Packages index, at `cache_path` and decoded as `name` says, that
 /// lists `artifact_path`: its SHA-256 for the file and its distribution.
 async fn pool_entry_in_indexes(
@@ -1945,18 +1962,32 @@ async fn pool_entry_in_indexes(
         {
             continue;
         }
-        // #2561: permit-scoped decode on this serve path (each cached index
-        // inflates up to the 128 MiB budget); on saturation it waits briefly for
-        // a slot, then sheds 503 (#6230); the
-        // permit is released before the next cache read.
-        let Some(text) = crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
-            decompress_packages_index(&name, &bytes)
-        })
-        .await?
-        else {
-            continue;
+        // Every pool request walks the same cached indexes, and decoding and
+        // parsing one (up to 128 MiB of text) costs ~1 CPU-second. The parsed
+        // table is a pure function of the bytes and the way they are decoded,
+        // so it is kept under the digest just computed: a changed index hashes
+        // differently and is parsed afresh.
+        let key = (actual.clone(), name.clone());
+        let map = match parsed_packages_cache().get(&key).await {
+            Some(map) => map,
+            None => {
+                // #2561: permit-scoped decode on this serve path (each cached
+                // index inflates up to the 128 MiB budget); on saturation it
+                // waits briefly for a slot, then sheds 503 (#6230); the
+                // permit is released before the next cache read.
+                let Some(text) =
+                    crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
+                        decompress_packages_index(&name, &bytes)
+                    })
+                    .await?
+                else {
+                    continue;
+                };
+                let map = std::sync::Arc::new(crate::formats::debian::parse_packages_index(&text));
+                parsed_packages_cache().insert(key, map.clone()).await;
+                map
+            }
         };
-        let map = crate::formats::debian::parse_packages_index(&text);
         if let Some(sha256) = resolve_pool_deb_checksum(&map, artifact_path) {
             let distribution =
                 packages_index_distribution(&cache_path, component).unwrap_or_default();
