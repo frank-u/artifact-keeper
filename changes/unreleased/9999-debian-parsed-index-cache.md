@@ -1,0 +1,5 @@
+---
+section: Fixed
+issues: [#9999]
+---
+- **A Debian proxy repository no longer decompresses and parses its cached `Packages` index on every pool request** (#9999). Each `pool/` request, hit or miss, looked the file up in every cached `Packages` index of the repository by reading, hashing, decompressing (up to 128 MiB) and parsing it again, about 1 CPU-second per `main` index. A mirror holding the trixie `main` index answered every package in 2 s or more at idle and 4-9 s while two builds ran, and apt, which fetches one file at a time, spent that long per package. The parsed table is now kept in memory under the SHA-256 of the index bytes and the way they are decoded, so an index that changes is parsed afresh, one nothing asks for any more ages out after 6 hours, and the cache is bounded at 600 000 index entries. An index that cannot be decoded (a decompression bomb) is remembered as such instead of being inflated to its cap on every request. A flat repository's lookup shares the same cache. The index is still read from storage and hashed on every request, which is what binds the table to the bytes the `Release` names.
