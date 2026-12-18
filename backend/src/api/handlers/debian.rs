@@ -1936,6 +1936,7 @@ async fn pool_entry_in_indexes(
         release,
     } in indexes
     {
+        let diag_t0 = std::time::Instant::now();
         let cached = if ignore_expiry {
             proxy
                 .get_cached_artifact_by_path_ignoring_expiry(repo_key, &cache_path)
@@ -1955,7 +1956,11 @@ async fn pool_entry_in_indexes(
         // A `by-hash/` entry says what it must hash to, and so does an index
         // the suite's `Release` names (#5695): bytes that are not the ones
         // named decide nothing, however they got into the cache.
+        let diag_read_ms = diag_t0.elapsed().as_millis();
+        let diag_t1 = std::time::Instant::now();
         let actual = crate::services::storage_service::StorageService::calculate_hash(&bytes);
+        let diag_hash_ms = diag_t1.elapsed().as_millis();
+        tracing::info!(target: "akdiag", stage = "pool_entry_index", path = %cache_path, bytes = bytes.len(), ignore_expiry, read_ms = diag_read_ms as u64, hash_ms = diag_hash_ms as u64, "akdiag");
         let mismatch = |want: &str| !actual.eq_ignore_ascii_case(want);
         if by_hash_sha256(&cache_path).is_some_and(mismatch)
             || sha256.as_deref().is_some_and(mismatch)
@@ -2198,7 +2203,9 @@ async fn resolve_gated_pool_index_entry(
     };
     let component = pool_file_index_component(artifact_path).unwrap_or(component);
     let target = (component, artifact_path);
+    let diag_start = std::time::Instant::now();
     let cached_paths = cached_dists_paths(db, proxy, repo_id, repo_key).await;
+    let diag_paths_ms = diag_start.elapsed().as_millis() as u64;
     let cached_set: std::collections::HashSet<&str> =
         cached_paths.iter().map(String::as_str).collect();
     let mut releases = HashMap::new();
@@ -2213,6 +2220,7 @@ async fn resolve_gated_pool_index_entry(
             indexes.push(index);
         }
     }
+    let diag_checked_ms = diag_start.elapsed().as_millis() as u64;
     let mut without_an_index = Vec::new();
     for dir in cached_suite_dirs(&cached_paths) {
         let Some(text) = cached_apt_release_text(proxy, repo_key, dir).await else {
@@ -2244,7 +2252,11 @@ async fn resolve_gated_pool_index_entry(
         }
         indexes.extend(by_hash);
     }
-    if let Some(entry) = pool_entry_in_indexes(proxy, repo_key, target, indexes, true).await? {
+    let diag_suites_ms = diag_start.elapsed().as_millis() as u64;
+    let diag_index_count = indexes.len();
+    let diag_found = pool_entry_in_indexes(proxy, repo_key, target, indexes, true).await?;
+    tracing::info!(target: "akdiag", stage = "resolve_gated", cached_paths = cached_paths.len(), indexes = diag_index_count, paths_ms = diag_paths_ms, through_checked_ms = diag_checked_ms, through_suites_ms = diag_suites_ms, total_ms = diag_start.elapsed().as_millis() as u64, "akdiag");
+    if let Some(entry) = diag_found {
         return Ok(Some((entry.sha256, entry.release)));
     }
     let repo = proxy_helpers::build_remote_repo_with_format(
@@ -2312,14 +2324,18 @@ async fn release_checked_index(
     // Checked here as well as when it is read, so a suite whose only cached
     // index is not the one named counts as having none, and has the named
     // one fetched (which evicts the stale copy).
+    let diag_t0 = std::time::Instant::now();
     let cached = proxy
         .get_cached_artifact_by_path_ignoring_expiry(repo_key, cache_path)
         .await
         .ok()
         .flatten()?;
-    if !crate::services::storage_service::StorageService::calculate_hash(&cached.content)
-        .eq_ignore_ascii_case(sha256)
-    {
+    let diag_read_ms = diag_t0.elapsed().as_millis();
+    let diag_t1 = std::time::Instant::now();
+    let diag_digest =
+        crate::services::storage_service::StorageService::calculate_hash(&cached.content);
+    tracing::info!(target: "akdiag", stage = "release_checked_index", path = %cache_path, bytes = cached.content.len(), read_ms = diag_read_ms as u64, hash_ms = diag_t1.elapsed().as_millis() as u64, "akdiag");
+    if !diag_digest.eq_ignore_ascii_case(sha256) {
         return None;
     }
     Some(IndexCandidate {
@@ -4773,22 +4789,29 @@ async fn serve_scanned_deb_download(
     let scanned = |(id, key, upstream): crate::api::handlers::proxy_scan_archive::ScannedRemote,
                    policy: proxy_helpers::MemberScanPolicy,
                    disposition: Option<String>| async move {
+        let diag_t0 = std::time::Instant::now();
         let (expected_sha256, release) =
             deb_member_digest_and_release(state, proxy, (id, &key, &upstream), route).await?;
-        serve_scanned_deb(
-            state,
-            proxy,
-            (id, &key, &upstream),
-            cache_key,
-            policy,
-            ctx,
-            DebPackage {
-                release,
-                expected_sha256,
-            },
-            disposition.as_deref(),
-        )
-        .await
+        tracing::info!(target: "akdiag", stage = "digest_and_release", ms = diag_t0.elapsed().as_millis() as u64, "akdiag");
+        {
+            let diag_t1 = std::time::Instant::now();
+            let diag_result = serve_scanned_deb(
+                state,
+                proxy,
+                (id, &key, &upstream),
+                cache_key,
+                policy,
+                ctx,
+                DebPackage {
+                    release,
+                    expected_sha256,
+                },
+                disposition.as_deref(),
+            )
+            .await;
+            tracing::info!(target: "akdiag", stage = "serve_scanned_deb", ms = diag_t1.elapsed().as_millis() as u64, "akdiag");
+            diag_result
+        }
     };
     crate::api::handlers::proxy_scan_archive::serve_scanned_package_download_over(
         state,

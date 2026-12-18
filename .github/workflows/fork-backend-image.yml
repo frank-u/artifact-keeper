@@ -3,9 +3,9 @@
 name: Fork backend image
 on:
   push:
-    branches: [fix/debian-parsed-index-cache]
+    branches: [diag/pool-timing]
 env:
-  TAG: 1.13.2-parsed-index.1
+  TAG: 1.13.2-parsed-index.diag1
 permissions:
   contents: read
   packages: write
