@@ -1,0 +1,67 @@
+# Fork-only validation of fix/debian-pool-parsed-index-cache: fmt, clippy and
+# the touched shards' tests, on hosted runners (the build needs more RAM than a
+# laptop has). Not part of the upstream branch.
+name: Fork validate
+on:
+  push:
+    branches: [fork/validate-perf]
+env:
+  SQLX_OFFLINE: "true"
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: never
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Swap and protoc
+        run: |
+          sudo fallocate -l 20G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile || true
+          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+      - run: rustup show
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy -p artifact-keeper-backend --lib -- -D warnings
+      - run: cargo clippy -p artifact-keeper-backend --lib --tests --features test-shard-services-2 -- -D warnings
+      - run: cargo clippy -p artifact-keeper-backend --lib --tests --features test-shard-handlers-1 -- -D warnings
+  services-2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Swap, protoc, nextest
+        run: |
+          sudo fallocate -l 20G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile || true
+          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin"
+      - run: rustup show
+      - run: cargo nextest run -p artifact-keeper-backend --lib --features test-shard-services-2 -E 'test(/^formats::debian::tests::/)' --no-fail-fast
+  handlers-1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: registry
+          POSTGRES_PASSWORD: registry
+          POSTGRES_DB: artifact_registry
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U registry" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://registry:registry@localhost:5432/artifact_registry
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Swap, protoc, nextest, sqlx
+        run: |
+          sudo fallocate -l 20G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile || true
+          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin"
+          cargo install sqlx-cli --locked --no-default-features --features postgres,rustls
+      - run: rustup show
+      - run: sqlx migrate run --source backend/migrations
+      - run: cargo nextest run -p artifact-keeper-backend --lib --features test-shard-handlers-1 -E 'test(/^api::handlers::debian::tests::/)' --no-fail-fast
