@@ -793,6 +793,37 @@ pub async fn paths_under_prefixes(
     Ok(paths)
 }
 
+/// Like [`paths_under_prefixes`], with the SHA-256 the catalog recorded for
+/// each path's bytes when they were cached (`None` for a row that has none).
+/// One query, so a caller that wants the digests does not read the bodies to
+/// learn them.
+pub async fn entries_under_prefixes(
+    db: &PgPool,
+    repository_id: Uuid,
+    path_prefixes: &[String],
+    limit: i64,
+) -> Result<Vec<(String, Option<String>)>> {
+    if path_prefixes.is_empty() || limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let patterns: Vec<String> = path_prefixes
+        .iter()
+        .map(|p| crate::api::handlers::like_any_overmatch_accepted(format!("{}%", p)))
+        .collect();
+    sqlx::query_as::<_, (String, Option<String>)>(concat!(
+        "SELECT path, checksum_sha256 FROM proxy_cache_artifacts \
+         WHERE repository_id = $1 AND path LIKE ANY($2) AND ",
+        not_placeholder_sql!(),
+        " ORDER BY path LIMIT $3",
+    ))
+    .bind(repository_id)
+    .bind(&patterns[..])
+    .bind(limit)
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))
+}
+
 /// Keyset-paged catalog listing for one repository, ordered by `path`
 /// (#2270 visibility / PF-002 seam). `after` is the last path from the previous
 /// page (exclusive); pass `None` for the first page.

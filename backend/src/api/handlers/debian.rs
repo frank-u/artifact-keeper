@@ -1935,6 +1935,11 @@ struct IndexCandidate {
     /// The release that same `Release` names (#5695): read from the text the
     /// digest was checked against, never re-read after the check.
     release: Option<crate::services::scanner_service::OsRelease>,
+    /// The SHA-256 the proxy catalog recorded for the cached bytes when they
+    /// were written. With it, an index already parsed under that digest is
+    /// answered without reading or hashing it again; without it (no catalog
+    /// row), every lookup reads and hashes.
+    digest: Option<String>,
 }
 
 /// What a cached Packages index records for a pool file.
@@ -1955,7 +1960,13 @@ impl IndexCandidate {
             cache_path,
             sha256: None,
             release: None,
+            digest: None,
         }
+    }
+
+    /// This candidate with the digest the catalog holds for it.
+    fn with_digest(self, digest: Option<String>) -> Self {
+        Self { digest, ..self }
     }
 }
 
@@ -1973,8 +1984,38 @@ async fn pool_entry_in_indexes(
         name,
         sha256,
         release,
+        digest,
     } in indexes
     {
+        // A `by-hash/` entry says what it must hash to, and so does an index
+        // the suite's `Release` names (#5695): bytes that are not the ones
+        // named decide nothing, however they got into the cache.
+        let named_by = |digest: &str| {
+            !by_hash_sha256(&cache_path).is_some_and(|want| !digest.eq_ignore_ascii_case(want))
+                && !sha256
+                    .as_deref()
+                    .is_some_and(|want| !digest.eq_ignore_ascii_case(want))
+        };
+        // The catalog's digest names the bytes without reading them. When the
+        // table of those bytes is already held, nothing else is needed.
+        let held = match digest.as_deref() {
+            Some(digest) if !named_by(digest) => continue,
+            Some(digest) => parsed_packages_cache().get(digest, &name).await,
+            None => None,
+        };
+        if let Some(held) = held {
+            let Some(map) = held else { continue };
+            if let Some(sha256) = resolve_pool_deb_checksum(&map, artifact_path) {
+                let distribution =
+                    packages_index_distribution(&cache_path, component).unwrap_or_default();
+                return Ok(Some(PoolIndexEntry {
+                    sha256,
+                    distribution,
+                    release,
+                }));
+            }
+            continue;
+        }
         let cached = if ignore_expiry {
             proxy
                 .get_cached_artifact_by_path_ignoring_expiry(repo_key, &cache_path)
@@ -1991,13 +2032,14 @@ async fn pool_entry_in_indexes(
         let Ok(Some(proxy_helpers::CachedBody { content: bytes, .. })) = cached else {
             continue;
         };
-        // A `by-hash/` entry says what it must hash to, and so does an index
-        // the suite's `Release` names (#5695): bytes that are not the ones
-        // named decide nothing, however they got into the cache.
         let actual = crate::services::storage_service::StorageService::calculate_hash(&bytes);
-        let mismatch = |want: &str| !actual.eq_ignore_ascii_case(want);
-        if by_hash_sha256(&cache_path).is_some_and(mismatch)
-            || sha256.as_deref().is_some_and(mismatch)
+        // The bytes are checked against the digest the catalog gave and against
+        // what names them, so a catalog row that no longer describes them
+        // decides nothing.
+        if !named_by(&actual)
+            || digest
+                .as_deref()
+                .is_some_and(|d| !actual.eq_ignore_ascii_case(d))
         {
             continue;
         }
@@ -2033,11 +2075,11 @@ async fn resolve_pool_index_entry(
     // `pool/updates/main/...` (Debian security) is listed by the `main` index,
     // not by an `updates` one; the route's component is `updates` there.
     let component = pool_file_index_component(artifact_path).unwrap_or(component);
-    let indexes = cached_dists_paths(db, proxy, repo_id, repo_key)
+    let indexes = cached_dists_entries(db, proxy, repo_id, repo_key)
         .await
         .into_iter()
-        .filter(|path| is_matching_packages_index(path, component, &arch))
-        .map(IndexCandidate::unchecked);
+        .filter(|(path, _)| is_matching_packages_index(path, component, &arch))
+        .map(|(path, digest)| IndexCandidate::unchecked(path).with_digest(digest));
     Ok(
         pool_entry_in_indexes(proxy, repo_key, (component, artifact_path), indexes, false)
             .await?
@@ -2182,6 +2224,7 @@ async fn fetch_named_packages_index(
             release: crate::api::handlers::proxy_scan_archive::os_release_from_apt_release(
                 release_text,
             ),
+            digest: Some(actual),
         })
 }
 
@@ -2217,17 +2260,27 @@ async fn resolve_gated_pool_index_entry(
     };
     let component = pool_file_index_component(artifact_path).unwrap_or(component);
     let target = (component, artifact_path);
-    let cached_paths = cached_dists_paths(db, proxy, repo_id, repo_key).await;
+    let cached_entries = cached_dists_entries(db, proxy, repo_id, repo_key).await;
+    let cached_paths: Vec<String> = cached_entries
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
     let cached_set: std::collections::HashSet<&str> =
         cached_paths.iter().map(String::as_str).collect();
+    // What the catalog recorded for each cached path's bytes.
+    let digests: HashMap<&str, &str> = cached_entries
+        .iter()
+        .filter_map(|(path, digest)| Some((path.as_str(), digest.as_deref()?)))
+        .collect();
     let mut releases = HashMap::new();
     let mut indexes: Vec<IndexCandidate> = Vec::new();
     for path in cached_paths
         .iter()
         .filter(|path| is_gated_packages_index(path, component, &arch))
     {
+        let digest = digests.get(path.as_str()).copied();
         if let Some(index) =
-            release_checked_index(proxy, repo_key, component, path, &mut releases).await
+            release_checked_index(proxy, repo_key, component, (path, digest), &mut releases).await
         {
             indexes.push(index);
         }
@@ -2242,11 +2295,16 @@ async fn resolve_gated_pool_index_entry(
             crate::api::handlers::proxy_scan_archive::os_release_from_apt_release(&text);
         let by_hash: Vec<IndexCandidate> = named
             .iter()
-            .map(|index| IndexCandidate {
-                cache_path: index.by_hash_path(dir),
-                name: index.path.clone(),
-                sha256: Some(index.sha256.clone()),
-                release: suite_release.clone(),
+            .map(|index| {
+                let cache_path = index.by_hash_path(dir);
+                let digest = digests.get(cache_path.as_str()).map(|d| d.to_string());
+                IndexCandidate {
+                    cache_path,
+                    name: index.path.clone(),
+                    sha256: Some(index.sha256.clone()),
+                    release: suite_release.clone(),
+                    digest,
+                }
             })
             .filter(|index| cached_set.contains(index.cache_path.as_str()))
             .collect();
@@ -2303,7 +2361,7 @@ async fn release_checked_index(
     proxy: &ProxyService,
     repo_key: &str,
     component: &str,
-    cache_path: &str,
+    (cache_path, digest): (&str, Option<&str>),
     releases: &mut HashMap<String, Option<CheckedRelease>>,
 ) -> Option<IndexCandidate> {
     let unchecked = IndexCandidate::unchecked(cache_path.to_string());
@@ -2331,19 +2389,28 @@ async fn release_checked_index(
     // Checked here as well as when it is read, so a suite whose only cached
     // index is not the one named counts as having none, and has the named
     // one fetched (which evicts the stale copy).
-    let cached = proxy
-        .get_cached_artifact_by_path_ignoring_expiry(repo_key, cache_path)
-        .await
-        .ok()
-        .flatten()?;
-    if !crate::services::storage_service::StorageService::calculate_hash(&cached.content)
-        .eq_ignore_ascii_case(sha256)
-    {
-        return None;
+    // The catalog's digest says what the cached bytes hashed to when they were
+    // written, so comparing it needs no read; without one, read and hash them.
+    if let Some(known) = digest {
+        if !known.eq_ignore_ascii_case(sha256) {
+            return None;
+        }
+    } else {
+        let cached = proxy
+            .get_cached_artifact_by_path_ignoring_expiry(repo_key, cache_path)
+            .await
+            .ok()
+            .flatten()?;
+        if !crate::services::storage_service::StorageService::calculate_hash(&cached.content)
+            .eq_ignore_ascii_case(sha256)
+        {
+            return None;
+        }
     }
     Some(IndexCandidate {
         sha256: Some(sha256.clone()),
         release: release.clone(),
+        digest: digest.map(str::to_string),
         ..unchecked
     })
 }
@@ -4601,17 +4668,17 @@ async fn cached_apt_release(
 }
 
 /// The cached proxy paths under `dists/`, from the catalog when it has rows.
-async fn cached_dists_paths(
+async fn cached_dists_entries(
     db: &PgPool,
     proxy: &ProxyService,
     repo_id: uuid::Uuid,
     repo_key: &str,
-) -> Vec<String> {
+) -> Vec<(String, Option<String>)> {
     if crate::services::proxy_catalog::has_rows(db, repo_id)
         .await
         .unwrap_or(false)
     {
-        crate::services::proxy_catalog::paths_under_prefixes(
+        crate::services::proxy_catalog::entries_under_prefixes(
             db,
             repo_id,
             &["dists/".to_string()],
@@ -4620,7 +4687,13 @@ async fn cached_dists_paths(
         .await
         .unwrap_or_default()
     } else {
-        proxy.list_cached_paths(repo_key).await
+        // No catalog: the paths, and no digest to go by.
+        proxy
+            .list_cached_paths(repo_key)
+            .await
+            .into_iter()
+            .map(|path| (path, None))
+            .collect()
     }
 }
 
@@ -9124,6 +9197,128 @@ mod virtual_dists_cap_tests {
 
         assert_eq!(first, Some(sha.clone()));
         assert_eq!(second, Some(sha), "the second lookup re-read the sidecar");
+    }
+
+    /// A Debian remote whose `index_path` Packages index lists `deb` with
+    /// `sha`, fetched into a proxy cache under a temporary directory.
+    async fn cached_debian_index(
+        pool: &PgPool,
+        index_path: &str,
+        (deb, sha): (&str, &str),
+    ) -> (ProxyService, uuid::Uuid, String, std::path::PathBuf) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{index_path}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "Package: hello\nFilename: {deb}\nSize: 4\nSHA256: {sha}\n"
+            )))
+            .mount(&server)
+            .await;
+        let tmp = std::env::temp_dir().join(format!("dbg-tierb-digest-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let root = tmp.to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), root);
+        let repo_id = insert_remote_debian_member(pool, root, &server.uri()).await;
+        let repo_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .fetch_one(pool)
+            .await
+            .expect("repo key");
+        let repo = proxy_helpers::build_remote_repo_with_format(
+            repo_id,
+            &repo_key,
+            &server.uri(),
+            RepositoryFormat::Debian,
+        );
+        proxy
+            .fetch_artifact(&repo, index_path)
+            .await
+            .expect("cache index");
+        (proxy, repo_id, repo_key, tmp)
+    }
+
+    /// The catalog records the SHA-256 of an index's bytes, so once a table is
+    /// parsed under that digest a lookup needs neither the bytes nor a hash of
+    /// them: with the body removed from storage behind the service's back, the
+    /// second lookup still finds the file.
+    #[tokio::test]
+    async fn tier_b_answers_from_the_parsed_table_without_reading_the_index() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let index_path = "dists/noble/main/binary-amd64/Packages";
+        let deb = "pool/main/h/hello/hello_1.0_amd64.deb";
+        let sha = "c".repeat(64);
+        let (proxy, repo_id, repo_key, tmp) =
+            cached_debian_index(&pool, index_path, (deb, &sha)).await;
+
+        let recorded: Option<String> = sqlx::query_scalar(
+            "SELECT checksum_sha256 FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo_id)
+        .bind(index_path)
+        .fetch_one(&pool)
+        .await
+        .expect("catalog row");
+        let first = resolve_pool_expected_checksum(&pool, &proxy, repo_id, &repo_key, "main", deb)
+            .await
+            .expect("first lookup");
+        let body = crate::services::proxy_service::ProxyService::cache_storage_key(
+            &crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+            &repo_key,
+            index_path,
+        )
+        .expect("body key");
+        std::fs::remove_file(tmp.join(&body)).expect("remove body");
+        let second = resolve_pool_expected_checksum(&pool, &proxy, repo_id, &repo_key, "main", deb)
+            .await
+            .expect("second lookup");
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(recorded.is_some(), "the catalog recorded no digest");
+        assert_eq!(first, Some(sha.clone()));
+        assert_eq!(second, Some(sha), "the second lookup read the index again");
+    }
+
+    /// A catalog digest that is not the one the bytes hash to describes
+    /// nothing: the index decides nothing rather than being taken on the
+    /// catalog's word.
+    #[tokio::test]
+    async fn tier_b_does_not_take_a_catalog_digest_the_bytes_do_not_match() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let index_path = "dists/noble/main/binary-amd64/Packages";
+        let deb = "pool/main/h/hello/hello_1.0_amd64.deb";
+        let sha = "d".repeat(64);
+        let (proxy, repo_id, repo_key, tmp) =
+            cached_debian_index(&pool, index_path, (deb, &sha)).await;
+
+        sqlx::query(
+            "UPDATE proxy_cache_artifacts SET checksum_sha256 = $3 WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo_id)
+        .bind(index_path)
+        .bind("0".repeat(64))
+        .execute(&pool)
+        .await
+        .expect("corrupt the recorded digest");
+        let lookup = resolve_pool_expected_checksum(&pool, &proxy, repo_id, &repo_key, "main", deb)
+            .await
+            .expect("lookup");
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(lookup, None);
     }
 
     #[tokio::test]

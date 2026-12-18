@@ -1007,6 +1007,15 @@ impl ParsedPackagesCache {
         }
     }
 
+    /// What the cache holds for the index whose bytes hash to `digest`, decoded
+    /// as `name`, without loading anything: `None` when it holds nothing,
+    /// `Some(None)` for an index it remembers as undecodable.
+    pub async fn get(&self, digest: &str, name: &str) -> Option<Option<Arc<PackagesTable>>> {
+        self.tables
+            .get(&(digest.to_ascii_lowercase(), name.to_string()))
+            .await
+    }
+
     /// The table of the index whose bytes hash to `digest` and that is decoded
     /// as `name`, from `load` on a miss. `Ok(None)` is an index that cannot be
     /// decoded.
@@ -2164,6 +2173,28 @@ Size: 100
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(second.len(), 3, "the second lookup got the first's table");
+    }
+
+    #[tokio::test]
+    async fn parsed_cache_get_answers_without_loading() {
+        let cache = parsed_cache(1000);
+        assert!(cache.get("d", "x/Packages").await.is_none());
+        cache
+            .get_or_load("d", "x/Packages", || async {
+                Ok::<_, ()>(Some(table_of(2)))
+            })
+            .await
+            .unwrap();
+        cache
+            .get_or_load("bomb", "x/Packages.gz", || async { Ok::<_, ()>(None) })
+            .await
+            .unwrap();
+        assert_eq!(
+            cache.get("D", "x/Packages").await.unwrap().unwrap().len(),
+            2
+        );
+        assert!(cache.get("bomb", "x/Packages.gz").await.unwrap().is_none());
+        assert!(cache.get("d", "x/Packages.gz").await.is_none());
     }
 
     #[tokio::test]
