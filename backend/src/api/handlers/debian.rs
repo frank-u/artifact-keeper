@@ -9205,7 +9205,12 @@ mod virtual_dists_cap_tests {
         pool: &PgPool,
         index_path: &str,
         (deb, sha): (&str, &str),
-    ) -> (ProxyService, uuid::Uuid, String, std::path::PathBuf) {
+    ) -> (
+        std::sync::Arc<ProxyService>,
+        uuid::Uuid,
+        String,
+        std::path::PathBuf,
+    ) {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(wm_path(format!("/{index_path}")))
