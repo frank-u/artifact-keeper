@@ -1846,6 +1846,50 @@ fn read_index_capped<R: Read>(reader: R) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+/// Parsed tables kept at most this many index entries in all (~15 MiB per
+/// 60 000-package `main` index), so a handful of mirrors fit and a stray
+/// index cannot grow the heap.
+const PARSED_PACKAGES_MAX_ENTRIES: u64 = 600_000;
+
+/// How long a table nobody looks up stays: an index nothing asks for any more
+/// (an older by-hash copy) leaves on its own.
+const PARSED_PACKAGES_IDLE: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+fn parsed_packages_cache() -> &'static crate::formats::debian::ParsedPackagesCache {
+    static CACHE: std::sync::OnceLock<crate::formats::debian::ParsedPackagesCache> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        crate::formats::debian::ParsedPackagesCache::new(
+            PARSED_PACKAGES_MAX_ENTRIES,
+            PARSED_PACKAGES_IDLE,
+        )
+    })
+}
+
+/// The parsed table of a cached Packages index, decoded as `name` says, from
+/// the cache of tables when `digest` (the SHA-256 of `bytes`) has been parsed
+/// before. `None` when the index cannot be decoded; `Err` only when the decode
+/// slots are saturated (#2561), which sheds the request with a retryable 503.
+async fn parsed_packages_index(
+    digest: &str,
+    name: &str,
+    bytes: &[u8],
+) -> crate::error::Result<Option<std::sync::Arc<crate::formats::debian::PackagesTable>>> {
+    parsed_packages_cache()
+        .get_or_load(digest, name, || async {
+            // #2561: permit-scoped decode on the serve path (each cached index
+            // inflates up to the 128 MiB budget); on saturation it waits
+            // briefly for a slot, then sheds 503 (#6230). The permit is
+            // released before the next cache read.
+            let text = crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
+                decompress_packages_index(name, bytes)
+            })
+            .await?;
+            Ok(text.map(|text| crate::formats::debian::parse_packages_index(&text)))
+        })
+        .await
+}
+
 /// Tier B resolver: find the SHA-256 the cached Packages index records for a
 /// pool artifact, so the streamed `.deb` download can gate its cache commit on
 /// it. Best-effort: `Ok(None)` when no cached Packages index covers the file
@@ -1957,18 +2001,9 @@ async fn pool_entry_in_indexes(
         {
             continue;
         }
-        // #2561: permit-scoped decode on this serve path (each cached index
-        // inflates up to the 128 MiB budget); on saturation it waits briefly for
-        // a slot, then sheds 503 (#6230); the
-        // permit is released before the next cache read.
-        let Some(text) = crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
-            decompress_packages_index(&name, &bytes)
-        })
-        .await?
-        else {
+        let Some(map) = parsed_packages_index(&actual, &name, &bytes).await? else {
             continue;
         };
-        let map = crate::formats::debian::parse_packages_index(&text);
         if let Some(sha256) = resolve_pool_deb_checksum(&map, artifact_path) {
             let distribution =
                 packages_index_distribution(&cache_path, component).unwrap_or_default();
@@ -3801,15 +3836,10 @@ async fn resolve_flat_expected_checksum(
         else {
             continue;
         };
-        // #2561: permit-scoped decode, same as the pool resolver.
-        let Some(text) = crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
-            decompress_packages_index(&cache_path, &bytes)
-        })
-        .await?
-        else {
+        let digest = crate::services::storage_service::StorageService::calculate_hash(&bytes);
+        let Some(map) = parsed_packages_index(&digest, &cache_path, &bytes).await? else {
             continue;
         };
-        let map = crate::formats::debian::parse_packages_index(&text);
         if let Some(sha) = resolve_pool_deb_checksum(&map, package_path)
             .or_else(|| resolve_pool_deb_checksum(&map, &dotted))
         {
@@ -8853,6 +8883,86 @@ mod virtual_dists_cap_tests {
             decompress_packages_index("dists/x/main/binary-amd64/Packages.gz", &too_big),
             None
         );
+    }
+
+    fn packages_text(deb: &str, sha: &str) -> String {
+        format!("Package: p\nFilename: {deb}\nSize: 4\nSHA256: {sha}\n")
+    }
+
+    #[tokio::test]
+    async fn parsed_packages_index_answers_as_a_direct_parse_for_every_encoding() {
+        let deb = "pool/main/e/enc/enc_1_amd64.deb";
+        let sha = "e".repeat(64);
+        let text = packages_text(deb, &sha);
+        let plain = text.clone().into_bytes();
+        for (name, bytes) in [
+            ("dists/x/main/binary-amd64/Packages", plain.clone()),
+            ("dists/x/main/binary-amd64/Packages.gz", gzip(&plain)),
+            ("dists/x/main/binary-amd64/Packages.xz", xz(&plain)),
+        ] {
+            let digest = crate::services::storage_service::StorageService::calculate_hash(&bytes);
+            let table = parsed_packages_index(&digest, name, &bytes)
+                .await
+                .expect("decode slot")
+                .expect("decodes");
+            assert_eq!(*table, crate::formats::debian::parse_packages_index(&text));
+            assert_eq!(resolve_pool_deb_checksum(&table, deb), Some(sha.clone()));
+        }
+    }
+
+    #[tokio::test]
+    async fn parsed_packages_index_does_not_decode_a_digest_it_has_parsed() {
+        // The key is the digest, so a second lookup under it never reads the
+        // bytes: garbage under the same digest still answers from the table.
+        let deb = "pool/main/w/warm/warm_1_amd64.deb";
+        let sha = "f".repeat(64);
+        let bytes = gzip(packages_text(deb, &sha).as_bytes());
+        let digest = crate::services::storage_service::StorageService::calculate_hash(&bytes);
+        let name = "dists/x/main/binary-amd64/Packages.gz";
+        parsed_packages_index(&digest, name, &bytes)
+            .await
+            .expect("decode slot");
+        let warm = parsed_packages_index(&digest, name, b"not an index")
+            .await
+            .expect("decode slot")
+            .expect("kept");
+        assert_eq!(resolve_pool_deb_checksum(&warm, deb), Some(sha));
+    }
+
+    #[tokio::test]
+    async fn parsed_packages_index_follows_an_index_that_changes_under_one_path() {
+        // The same cache path holding new bytes is a new digest: the answer
+        // changes with the index, it is not served from the old table.
+        let deb = "pool/main/c/chg/chg_1_amd64.deb";
+        let name = "dists/x/main/binary-amd64/Packages.gz";
+        let mut answers = Vec::new();
+        for sha in ["1".repeat(64), "2".repeat(64)] {
+            let bytes = gzip(packages_text(deb, &sha).as_bytes());
+            let digest = crate::services::storage_service::StorageService::calculate_hash(&bytes);
+            let table = parsed_packages_index(&digest, name, &bytes)
+                .await
+                .expect("decode slot")
+                .expect("decodes");
+            answers.push(resolve_pool_deb_checksum(&table, deb));
+        }
+        assert_eq!(answers, [Some("1".repeat(64)), Some("2".repeat(64))]);
+    }
+
+    #[tokio::test]
+    async fn parsed_packages_index_refuses_an_oversized_index_once() {
+        // Oversized compressed input is refused before decoding. Under one
+        // digest the refusal is kept, so a valid body offered afterwards is not
+        // consulted either: the digest names the bytes that were refused.
+        let too_big = vec![9u8; MAX_COMPRESSED_INDEX_BYTES + 1];
+        let digest = crate::services::storage_service::StorageService::calculate_hash(&too_big);
+        let name = "dists/x/main/binary-amd64/Packages.gz";
+        let refused = parsed_packages_index(&digest, name, &too_big)
+            .await
+            .expect("decode slot");
+        let again = parsed_packages_index(&digest, name, &gzip(b"Package: p\n"))
+            .await
+            .expect("decode slot");
+        assert!(refused.is_none() && again.is_none());
     }
 
     #[tokio::test]
